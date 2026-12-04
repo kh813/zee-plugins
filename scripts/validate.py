@@ -39,8 +39,11 @@ def validate():
         expected_id = cfg.get("id")
         assert expected_id == pid, f"ID mismatch in {ptoml}: expected '{pid}', got '{expected_id}'"
 
-        ptype = cfg.get("type", p.get("type", "wasm"))
-        entry = cfg.get("entry", "init.lua" if ptype == "lua" else "plugin.wasm")
+        ptype = cfg.get("type", p.get("type", "lua"))
+        assert ptype in ("lua", "theme", "syntax", "locale"), (
+            f"Unsupported plugin type '{ptype}' in {ptoml} (WASM plugins are retired; use 'lua', 'theme', 'syntax', or 'locale')"
+        )
+        entry = cfg.get("entry", "init.lua" if ptype == "lua" else f"{pid}.toml")
         entry_path = os.path.join(pdir, entry)
         assert os.path.isfile(entry_path), f"Plugin entry file missing: {entry_path}"
 

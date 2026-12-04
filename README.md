@@ -2,7 +2,9 @@
 
 Official plugin registry and showcase for the [Zee](https://github.com/kh813/zee) text editor.
 
-Zee supports extensible plugins written in both **Lua** (for rapid scripting, text transformation, and custom workflows) and **WebAssembly (WASM)** (for high-performance algorithms, custom parsers, and language outlines).
+Zee supports extensible plugins written in **Lua 5.4** (for text transformation, outlines, and custom workflows) alongside declarative TOML extensions for themes, syntax definitions, and UI localization packs.
+
+> **Note**: WebAssembly (`.wasm`) plugins were retired in Zee `v0.4.0` in favor of Lua 5.4.
 
 ---
 
@@ -10,10 +12,11 @@ Zee supports extensible plugins written in both **Lua** (for rapid scripting, te
 
 | Plugin ID | Type | Description | Commands |
 | :--- | :--- | :--- | :--- |
-| **`lorem-ipsum`** | `Lua` | Generate and insert placeholder text (sentences, paragraphs) | `lorem_sentence`, `lorem_paragraph` |
+| **`git-easy`** | `Lua` | [Experimental] Simple personal Git version control for Markdown notes & docs | `git_easy_snapshot`, `git_easy_new_draft`, `git_easy_merge_draft`, `git_easy_history`, ... |
+| **`lorem-ipsum`** | `Lua` | Generate and insert placeholder text (sentences, paragraphs) | `lorem_sentence`, `lorem_paragraph`, `lorem_paragraphs_3` |
 | **`case-converter`** | `Lua` | Convert selection or word to camelCase, snake_case, kebab-case, or CONSTANT_CASE | `to_camel_case`, `to_snake_case`, `to_kebab_case`, `to_constant_case` |
 | **`markdown-toc`** | `Lua` | Generate a Table of Contents from Markdown headings | `generate_toc` |
-| **`text-tools`** | `WASM` | High-performance line sorting, JSON formatting/minifying, and text transforms | `sort_lines`, `reverse_lines`, `format_json`, `minify_json` |
+| **`text-tools`** | `Lua` | Line sorting/reversing, case conversion, JSON formatting/minifying, and Markdown outline | `format_json`, `minify_json`, `sort_lines`, `reverse_lines`, `to_uppercase`, `to_lowercase`, `to_snake_case`, `to_camel_case` |
 
 ---
 
@@ -39,7 +42,7 @@ cp -r /tmp/zee-plugins/plugins/case-converter ~/.config/zee/plugins/
 
 ## ✍️ Authoring a Plugin
 
-### 1. Lua Plugins (`type = "lua"`)
+### Lua Plugins (`type = "lua"`)
 
 A Lua plugin consists of:
 1. `plugin.toml`: Metadata and declared commands
@@ -82,23 +85,15 @@ return M
 
 ---
 
-### 2. WASM Plugins (`type = "wasm"`)
+### Host API (`zee` global table)
 
-WebAssembly plugins are compiled to standard WASI / wasm32-unknown-unknown targets. They offer near-native execution speed, memory safety, and complete portability across macOS, Windows, and Linux.
+Zee exposes built-in host helpers to every Lua plugin:
+- `zee.version`: Zee editor version string
+- `zee.log(msg)`: Write a log message to stderr
+- `zee.format_json(text)`: Pretty-print JSON (returns input unchanged if invalid)
+- `zee.minify_json(text)`: Minify JSON (returns input unchanged if invalid)
 
-#### Example `plugin.toml`:
-```toml
-id = "text-tools"
-name = "Standard Text Tools"
-version = "0.1.0"
-type = "wasm"
-entry = "plugin.wasm"
-description = "High-performance text manipulation"
-
-[capabilities]
-outline_provider = true
-commands = ["format_json", "sort_lines"]
-```
+Plugins can also export `M.parse_outline(content)` returning a JSON array of `OutlineNode` objects to populate the Outline sidebar (see [`plugins/text-tools/init.lua`](plugins/text-tools/init.lua)).
 
 ---
 
