@@ -1,5 +1,6 @@
--- Zee Plugin: Git Easy
+-- Zee Plugin: Git Easy (VCS Provider)
 -- Simple, personal Git version control for Markdown documents and skills.
+-- All Git logic lives cleanly inside this plugin using Zee's VCS-agnostic host API (`zee.*`).
 
 local M = {}
 
@@ -7,7 +8,6 @@ local M = {}
 -- Constants & Templates
 -- ---------------------------------------------------------------------------
 
--- Cross-platform OS & Editor ignore patterns grouped by platform
 local OS_SECTIONS = {
     {
         name = "macOS",
@@ -19,7 +19,7 @@ local OS_SECTIONS = {
             ".Trashes",
             ".AppleDouble",
             ".LSOverride",
-        }
+        },
     },
     {
         name = "Windows",
@@ -30,7 +30,7 @@ local OS_SECTIONS = {
             "ehthumbs_vista.db",
             "desktop.ini",
             "$RECYCLE.BIN/",
-        }
+        },
     },
     {
         name = "Linux & Temporary Files",
@@ -43,8 +43,8 @@ local OS_SECTIONS = {
             "*.tmp",
             "*.bak",
             ".zee/",
-        }
-    }
+        },
+    },
 }
 
 local DEFAULT_GITIGNORE = [[# ==============================================================================
@@ -90,92 +90,123 @@ node_modules/
 ]]
 
 -- ---------------------------------------------------------------------------
--- Shell & Git Utilities
+-- Localization Helpers
 -- ---------------------------------------------------------------------------
 
-local function get_workspace_root()
-    local ws = os.getenv("ZEE_WORKSPACE_ROOT")
-    if ws and ws ~= "" then
-        return ws
+local function is_ja(lang)
+    return type(lang) == "string" and lang:sub(1, 2):lower() == "ja"
+end
+
+local function tr(lang, en, ja)
+    if is_ja(lang) then
+        return ja
+    end
+    return en
+end
+
+-- ---------------------------------------------------------------------------
+-- Safe Subprocess & Path Helpers (using Zee host API, zero shell interpolation)
+-- ---------------------------------------------------------------------------
+
+local function trim(s)
+    if not s then return "" end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function git_run(root, args)
+    local res = zee.exec("git", args, root)
+    return res
+end
+
+local function git_stdout(root, args)
+    local res = git_run(root, args)
+    return trim(res.stdout), res.ok, trim(res.stderr)
+end
+
+local function is_git_repo(root)
+    local out, ok = git_stdout(root, { "rev-parse", "--is-inside-work-tree" })
+    return ok and out == "true"
+end
+
+local function get_current_branch(root)
+    local branch, ok = git_stdout(root, { "branch", "--show-current" })
+    if ok and branch ~= "" then
+        return branch
+    end
+    local rev, rev_ok = git_stdout(root, { "rev-parse", "--short", "HEAD" })
+    if rev_ok and rev ~= "" then
+        return "(detached " .. rev .. ")"
+    end
+    return "main"
+end
+
+local function get_main_branch(root)
+    local _, ok_main = git_stdout(root, { "rev-parse", "--verify", "refs/heads/main" })
+    if ok_main then return "main" end
+    local _, ok_master = git_stdout(root, { "rev-parse", "--verify", "refs/heads/master" })
+    if ok_master then return "master" end
+    return "main"
+end
+
+local function get_last_draft(root)
+    local val, ok = git_stdout(root, { "config", "--local", "git-easy.last-draft" })
+    if ok and val ~= "" then
+        return val
+    end
+    local list_out, list_ok = git_stdout(root, { "branch", "--list", "draft/*", "--sort=-committerdate" })
+    if list_ok and list_out ~= "" then
+        for line in list_out:gmatch("[^\r\n]+") do
+            local clean = trim(line:gsub("^%*", ""))
+            if clean ~= "" then
+                return clean
+            end
+        end
     end
     return nil
 end
 
-local function git_exec(cmd_str)
-    local ws = get_workspace_root()
-    local cmd
-    if ws and ws ~= "" then
-        cmd = string.format('git -C "%s" %s 2>&1', ws:gsub('"', '\\"'), cmd_str)
-    else
-        cmd = "git " .. cmd_str .. " 2>&1"
+local function set_last_draft(root, branch_name)
+    if branch_name and branch_name ~= "" then
+        git_run(root, { "config", "--local", "git-easy.last-draft", branch_name })
     end
-    local handle = io.popen(cmd)
-    if not handle then
-        return nil, "Failed to execute git process"
-    end
-    local output = handle:read("*a") or ""
-    local ok = handle:close()
-    -- Clean trailing whitespace/newlines
-    output = output:gsub("[\r\n]+$", "")
-    return output, ok
 end
 
-local function is_git_installed()
-    local _, ok = git_exec("--version")
-    return ok
+local function ensure_git_identity(root)
+    local name, ok_name = git_stdout(root, { "config", "user.name" })
+    if not ok_name or name == "" then
+        git_run(root, { "config", "--local", "user.name", "Zee User" })
+    end
+    local email, ok_email = git_stdout(root, { "config", "user.email" })
+    if not ok_email or email == "" then
+        git_run(root, { "config", "--local", "user.email", "zee@local" })
+    end
 end
 
-local function get_repo_root()
-    local ws = get_workspace_root()
-    if ws and ws ~= "" then
-        return ws
-    end
-    local root, ok = git_exec("rev-parse --show-toplevel")
-    if ok and root and root ~= "" then
-        return root
-    end
-    return "."
-end
-
-local function cleanup_tracked_os_garbage()
-    -- Automatically detect and untrack OS garbage files if they were accidentally tracked
-    local tracked_files, ok = git_exec("ls-files")
-    if ok and tracked_files and tracked_files ~= "" then
-        for line in tracked_files:gmatch("[^\r\n]+") do
-            local basename = line:match("([^/]+)$") or line
-            if basename == ".DS_Store" or basename == "Thumbs.db" or basename == "desktop.ini" or basename:match("^%._") then
-                git_exec(string.format('rm --cached --quiet "%s"', line:gsub('"', '\\"')))
-            end
+local function cleanup_tracked_os_garbage(root)
+    local tracked, ok = git_stdout(root, { "ls-files" })
+    if not ok or tracked == "" then return end
+    for line in tracked:gmatch("[^\r\n]+") do
+        local base = line:match("([^/\\]+)$") or line
+        if base == ".DS_Store" or base == "Thumbs.db" or base == "desktop.ini" or base:match("^%._") then
+            git_run(root, { "rm", "--cached", "--quiet", "--", line })
         end
     end
 end
 
-local function ensure_gitignore()
-    local root = get_repo_root()
-    local gitignore_path = root .. "/.gitignore"
-    local f = io.open(gitignore_path, "r")
-    if not f then
-        -- Create fresh .gitignore with full defaults
-        local wf = io.open(gitignore_path, "w")
-        if wf then
-            wf:write(DEFAULT_GITIGNORE)
-            wf:close()
-        end
+local function ensure_gitignore(root)
+    local gitignore_path = zee.join_path(root, ".gitignore")
+    local existing = zee.read_file(gitignore_path)
+    if not existing then
+        zee.write_file(gitignore_path, DEFAULT_GITIGNORE)
     else
-        -- If .gitignore already exists, check what is already configured
-        local existing = f:read("*a") or ""
-        f:close()
-
-        -- Parse all non-comment active rules
         local existing_rules = {}
         for line in existing:gmatch("[^\r\n]+") do
-            local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
-            if #trimmed > 0 and not trimmed:match("^#") then
-                existing_rules[trimmed] = true
+            local t = trim(line)
+            if #t > 0 and not t:match("^#") then
+                existing_rules[t] = true
             end
         end
 
-        -- Check if any cross-platform OS pattern is missing
         local has_missing = false
         for _, section in ipairs(OS_SECTIONS) do
             for _, pat in ipairs(section.patterns) do
@@ -188,578 +219,577 @@ local function ensure_gitignore()
         end
 
         if has_missing then
-            local buf = {}
+            local buf = { existing }
             if #existing > 0 and existing:sub(-1) ~= "\n" then
-                table.insert(buf, "")
+                table.insert(buf, "\n")
             end
-            table.insert(buf, "")
-            table.insert(buf, "# ==============================================================================")
-            table.insert(buf, "# Protected by Git Easy (Cross-Platform OS & Editor Ignores)")
-            table.insert(buf, "# ==============================================================================")
-
+            table.insert(buf, "\n# ==============================================================================\n")
+            table.insert(buf, "# Protected by Git Easy (Cross-Platform OS & Editor Ignores)\n")
+            table.insert(buf, "# ==============================================================================\n")
             for _, section in ipairs(OS_SECTIONS) do
-                table.insert(buf, "# " .. section.name)
+                table.insert(buf, "# " .. section.name .. "\n")
                 for _, pat in ipairs(section.patterns) do
                     if existing_rules[pat] then
-                        table.insert(buf, "# " .. pat .. " (already in .gitignore)")
+                        table.insert(buf, "# " .. pat .. " (already in .gitignore)\n")
                     else
-                        table.insert(buf, pat)
+                        table.insert(buf, pat .. "\n")
                         existing_rules[pat] = true
                     end
                 end
-                table.insert(buf, "")
+                table.insert(buf, "\n")
             end
-
-            local af = io.open(gitignore_path, "a")
-            if af then
-                af:write(table.concat(buf, "\n"))
-                af:close()
-            end
+            zee.write_file(gitignore_path, table.concat(buf, ""))
         end
     end
-
-    -- Clean any accidentally tracked OS files from index
-    cleanup_tracked_os_garbage()
+    cleanup_tracked_os_garbage(root)
 end
 
-local function ensure_git_repo()
-    local _, ok = git_exec("rev-parse --is-inside-work-tree")
-    if not ok then
-        git_exec("init")
-        -- Initialize with default main branch
-        git_exec("branch -M main")
+local function normalize_rel_path(root, target_path)
+    if not target_path or target_path == "" then
+        return nil
     end
-    ensure_gitignore()
+    local rel = zee.rel_path(root, target_path)
+    if not rel or rel == "" or rel == "." then
+        return nil
+    end
+    rel = rel:gsub("\\", "/"):gsub("^%./", "")
+    return rel
 end
 
-local function get_current_branch()
-    local branch, ok = git_exec("branch --show-current")
-    if ok and branch and branch ~= "" then
-        return branch
-    end
-    -- Fallback for detached HEAD
-    local head_rev, _ = git_exec("rev-parse --short HEAD")
-    if head_rev and head_rev ~= "" then
-        return "(detached " .. head_rev .. ")"
-    end
-    return "main"
+local function is_path_ignored(root, target_path)
+    local rel = normalize_rel_path(root, target_path)
+    if not rel then return false end
+    local res = git_run(root, { "check-ignore", "-q", "--", rel })
+    return res.ok
 end
 
-local function get_main_branch()
-    local _, ok_main = git_exec("rev-parse --verify refs/heads/main")
-    if ok_main then return "main" end
-    local _, ok_master = git_exec("rev-parse --verify refs/heads/master")
-    if ok_master then return "master" end
-    return "main"
-end
-
-local function get_last_draft()
-    local val, ok = git_exec("config --local git-easy.last-draft")
-    if ok and val and val ~= "" then
-        return val
-    end
-    -- Fallback: check most recent draft branch
-    local branch_list, b_ok = git_exec("branch --list 'draft/*' --sort=-committerdate")
-    if b_ok and branch_list and branch_list ~= "" then
-        for b in branch_list:gmatch("[^\r\n]+") do
-            local clean = b:gsub("^[%*%s]+", "")
-            if clean ~= "" then
-                return clean
-            end
+local function take_snapshot_internal(root, allow_init, lang)
+    local initialized_now = false
+    if not is_git_repo(root) then
+        if not allow_init then
+            return false, tr(lang, "This folder is not a Git repository.", "このフォルダはGitリポジトリではありません。"), false
         end
-    end
-    return nil
-end
-
-local function set_last_draft(branch_name)
-    if branch_name and branch_name ~= "" then
-        git_exec(string.format("config --local git-easy.last-draft '%s'", branch_name))
-    end
-end
-
--- Get files modified in the last commit
-local function get_last_commit_files()
-    local output, ok = git_exec("diff-tree --no-commit-id --name-only -r HEAD")
-    local files = {}
-    if ok and output and output ~= "" then
-        for line in output:gmatch("[^\r\n]+") do
-            table.insert(files, line)
+        local init_res = git_run(root, { "init" })
+        if not init_res.ok then
+            return false, tr(lang, "Failed to initialize Git: ", "Gitの初期化に失敗しました: ") .. trim(init_res.stderr), false
         end
+        git_run(root, { "branch", "-M", "main" })
+        initialized_now = true
     end
-    return files
-end
 
--- Find modified files in git status
-local function get_modified_files()
-    local output, ok = git_exec("status --porcelain")
-    local files = {}
-    if ok and output and output ~= "" then
-        for line in output:gmatch("[^\r\n]+") do
-            local file = line:sub(4)
-            -- Trim quotes if any
-            file = file:gsub('^"', ''):gsub('"$', '')
-            table.insert(files, file)
-        end
+    ensure_git_identity(root)
+    ensure_gitignore(root)
+
+    local add_res = git_run(root, { "add", "-A" })
+    if not add_res.ok then
+        return false, tr(lang, "git add failed: ", "git add に失敗しました: ") .. trim(add_res.stderr), initialized_now
     end
-    return files
-end
 
--- Read file from disk
-local function read_file(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
-    local content = f:read("*a")
-    f:close()
-    return content
-end
-
--- Slugify a string for branch name
-local function slugify(str)
-    local slug = str:lower()
-    slug = slug:gsub("[^%w%s%-]", "")
-    slug = slug:gsub("%s+", "-")
-    slug = slug:gsub("^%-+", ""):gsub("%-+$", "")
-    if #slug == 0 then
-        slug = "draft"
+    local status_out, _ = git_stdout(root, { "status", "--porcelain" })
+    local has_head = git_run(root, { "rev-parse", "--verify", "HEAD" }).ok
+    if status_out == "" and has_head then
+        return true, tr(lang, "No changes to save (working tree is already clean).", "保存する変更はありません（すでに最新の状態です）。"), initialized_now
     end
-    return slug:sub(1, 30)
-end
 
--- Extract first Markdown heading from content
-local function extract_heading(content)
-    for line in content:gmatch("[^\r\n]+") do
-        local hashes, title = line:match("^(#+)%s+(.-)%s*$")
-        if hashes and title then
-            title = title:gsub("[%*_`]", "")
-            if #title > 0 then
-                return title:sub(1, 40)
-            end
-        end
+    local ts = zee.now_formatted()
+    local msg = initialized_now
+        and ("Initial snapshot: " .. ts)
+        or ("Snapshot: " .. ts)
+
+    local commit_args = { "commit", "-m", msg }
+    if status_out == "" and not has_head then
+        commit_args = { "commit", "--allow-empty", "-m", msg }
     end
-    return nil
+    local commit_res = git_run(root, commit_args)
+    if not commit_res.ok then
+        local detail = trim(commit_res.stderr)
+        if detail == "" then detail = trim(commit_res.stdout) end
+        return false, tr(lang, "Commit failed: ", "コミットに失敗しました: ") .. detail, initialized_now
+    end
+
+    if initialized_now then
+        return true, tr(
+            lang,
+            "Initialized Git repository and saved the first snapshot.\n(" .. msg .. ")",
+            "Gitリポジトリを作成し、初回スナップショットを保存しました。\n(" .. msg .. ")"
+        ), true
+    else
+        return true, tr(
+            lang,
+            "Snapshot saved.\n(" .. msg .. ")",
+            "スナップショットを保存しました。\n(" .. msg .. ")"
+        ), false
+    end
 end
 
 -- ---------------------------------------------------------------------------
--- Core Git Easy Commands
+-- Generic Zee VCS Provider Contract
 -- ---------------------------------------------------------------------------
 
--- 1. Save Snapshot (Commit)
-function M.save_snapshot(content)
-    ensure_git_repo()
-
-    local timestamp = os.date("%Y-%m-%d %H:%M")
-    local commit_msg = nil
-
-    -- Check if content looks like a short selection used as commit message
-    -- (e.g. user selected text under 80 chars without newlines)
-    if #content > 0 and #content <= 80 and not content:find("\n") then
-        commit_msg = string.format("Snapshot: %s (%s)", content, timestamp)
-    else
-        local heading = extract_heading(content)
-        if heading then
-            commit_msg = string.format("Snapshot: [%s] %s", heading, timestamp)
-        else
-            commit_msg = string.format("Snapshot: %s", timestamp)
-        end
+--- 1. Probe repository status, current branch, and recent commits (runs on background thread).
+function M.vcs_status(root, max_commits)
+    local limit = tonumber(max_commits) or 50
+    if not root or root == "" or not is_git_repo(root) then
+        return {
+            is_repo = false,
+            branch = "",
+            commits = {},
+        }
     end
 
-    -- Stage all changes and commit
-    git_exec("add -A")
-    local _, _ = git_exec(string.format('commit -m "%s"', commit_msg:gsub('"', '\\"')))
+    local branch = get_current_branch(root)
+    local commits = {}
+    local sep = "\31" -- ASCII Unit Separator
+    local fmt = "%h" .. sep .. "%an" .. sep .. "%cr" .. sep .. "%s"
+    local log_res = git_run(root, {
+        "log",
+        "-n", tostring(limit),
+        "--pretty=format:" .. fmt,
+    })
 
-    -- Always return the original content so editor buffer is preserved intact
-    return content
-end
-
--- 2. New Draft (Create and switch to a draft branch)
-function M.new_draft(content)
-    ensure_git_repo()
-
-    -- Automatically save current work first
-    M.save_snapshot(content)
-
-    local branch_suffix = nil
-    -- If user selected short text, use it as draft branch name
-    if #content > 0 and #content <= 50 and not content:find("\n") then
-        branch_suffix = slugify(content)
-    else
-        local heading = extract_heading(content)
-        if heading then
-            branch_suffix = slugify(heading) .. "-" .. os.date("%m%d-%H%M")
-        else
-            branch_suffix = "rev-" .. os.date("%Y%m%d-%H%M%S")
-        end
-    end
-
-    local branch_name = "draft/" .. branch_suffix
-    local _, ok = git_exec(string.format("checkout -b '%s'", branch_name))
-    if ok then
-        set_last_draft(branch_name)
-    end
-
-    return content
-end
-
--- 3. Merge Draft (Apply draft branch into main)
-function M.merge_draft(content)
-    ensure_git_repo()
-
-    local current = get_current_branch()
-    local main_branch = get_main_branch()
-
-    -- Check if currently on a draft branch
-    if current == main_branch or not current:match("^draft/") then
-        -- Already on main or not a draft, nothing to merge
-        return content
-    end
-
-    -- Save any remaining uncommitted changes in the draft
-    M.save_snapshot(content)
-
-    -- Switch to main branch
-    local _, switch_ok = git_exec(string.format("checkout '%s'", main_branch))
-    if not switch_ok then
-        return content
-    end
-
-    -- Merge draft into main with --no-ff to record explicit merge snapshot
-    local merge_msg = string.format("Apply draft '%s' into %s", current, main_branch)
-    local _, _ = git_exec(string.format('merge --no-ff "%s" -m "%s"', current, merge_msg))
-
-    -- Try to reload the active file from disk if modified
-    local commit_files = get_last_commit_files()
-    if #commit_files >= 1 then
-        local disk_content = read_file(commit_files[1])
-        if disk_content then
-            return disk_content
-        end
-    end
-
-    return content
-end
-
--- 4. Switch Draft / Main (Toggle between draft and main)
-function M.switch_draft(content)
-    ensure_git_repo()
-
-    local current = get_current_branch()
-    local main_branch = get_main_branch()
-    local target_branch = nil
-
-    -- Save changes before switching
-    M.save_snapshot(content)
-
-    if current:match("^draft/") then
-        -- Remember this draft before switching back to main
-        set_last_draft(current)
-        target_branch = main_branch
-    else
-        -- Currently on main, switch to last active draft
-        local last_draft = get_last_draft()
-        if last_draft then
-            target_branch = last_draft
-        else
-            -- No prior draft found, create a new one
-            return M.new_draft(content)
-        end
-    end
-
-    local _, ok = git_exec(string.format("checkout '%s'", target_branch))
-    if ok then
-        -- Try to reload file content from disk after branch checkout
-        local mod_files = get_modified_files()
-        if #mod_files == 1 then
-            local disk_content = read_file(mod_files[1])
-            if disk_content then
-                return disk_content
+    if log_res.ok and log_res.stdout and log_res.stdout ~= "" then
+        for line in log_res.stdout:gmatch("[^\r\n]+") do
+            local parts = {}
+            local start = 1
+            while true do
+                local idx = line:find(sep, start, true)
+                if not idx then
+                    table.insert(parts, line:sub(start))
+                    break
+                end
+                table.insert(parts, line:sub(start, idx - 1))
+                start = idx + 1
+            end
+            if #parts >= 4 then
+                table.insert(commits, {
+                    hash = parts[1],
+                    author = parts[2],
+                    time_ago = parts[3],
+                    message = parts[4],
+                })
             end
         end
     end
 
-    return content
+    return {
+        is_repo = true,
+        branch = branch,
+        commits = commits,
+    }
 end
 
--- 5. Restore Latest (Rollback buffer to HEAD snapshot)
-function M.restore_latest(content)
-    ensure_git_repo()
-
-    -- Look for the modified file in status
-    local mod_files = get_modified_files()
-    if #mod_files >= 1 then
-        local target_file = mod_files[1]
-        local head_content, ok = git_exec(string.format("show HEAD:'%s'", target_file))
-        if ok and head_content and head_content ~= "" then
-            return head_content
-        end
+--- 2. Return commit details for a clicked history item (runs on background thread).
+function M.vcs_commit_details(root, hash)
+    if type(hash) ~= "string" or not hash:match("^[0-9a-fA-F]+$") then
+        return "Invalid commit hash."
     end
-
-    -- Fallback: checkout working directory to HEAD
-    git_exec("checkout HEAD -- .")
-    if #mod_files >= 1 then
-        local disk_content = read_file(mod_files[1])
-        if disk_content then
-            return disk_content
-        end
+    local res = git_run(root, {
+        "show",
+        "--stat",
+        "--format=Commit: %H%nAuthor: %an <%ae>%nDate:   %ad%n%n%s%n%b",
+        "--date=format:%Y-%m-%d %H:%M:%S",
+        hash,
+    })
+    if res.ok then
+        return trim(res.stdout)
     end
-
-    return content
+    return trim(res.stderr)
 end
 
--- 6. View History (Insert/update version history markdown block)
-function M.history(content)
-    ensure_git_repo()
+--- 3. Return context-menu actions legal for the right-clicked path (runs on background thread).
+function M.vcs_actions(ctx)
+    local lang = ctx.lang or "en"
+    local actions = {}
 
-    local current_branch = get_current_branch()
-    local log_out, ok = git_exec('log -n 8 --pretty=format:"* %ad [%h] %s" --date=format:"%Y-%m-%d %H:%M"')
-
-    local history_body = ""
-    if ok and log_out and log_out ~= "" then
-        history_body = log_out
-    else
-        history_body = "* (No snapshot history found yet)"
-    end
-
-    local block = string.format(
-        "<!-- BEGIN Git Easy History -->\n### 📜 Version History (Branch: `%s`)\n%s\n<!-- END Git Easy History -->",
-        current_branch,
-        history_body
-    )
-
-    -- If history block already exists in document, replace it
-    if content:find("<!%-%- BEGIN Git Easy History %-%->") then
-        local pattern = "<!%-%- BEGIN Git Easy History %-%->.-<!%-%- END Git Easy History %-%->"
-        local updated, count = content:gsub(pattern, block)
-        if count > 0 then
-            return updated
+    -- Safe init rule: ONLY on an uninitialized custom workspace root folder
+    -- (never on subfolders, never inside an existing repo, never on default home dir).
+    if not ctx.is_repo then
+        if ctx.is_root and ctx.has_custom_root then
+            table.insert(actions, {
+                id = "init_snapshot",
+                label = tr(lang, "📸 Initialize Git (git init)", "📸 Git管理を開始 (git init)"),
+            })
         end
+        return actions
     end
 
-    -- If user selected text, replace the selection with the history block
-    if #content > 0 and #content <= 120 and not content:find("\n") then
-        return block
-    end
+    -- Inside an initialized Git repository:
+    table.insert(actions, {
+        id = "snapshot",
+        label = tr(lang, "📸 Snapshot (Commit)", "📸 スナップショット (Commit)"),
+    })
 
-    -- Otherwise append to end of document
-    if content:sub(-1) == "\n" then
-        return content .. "\n" .. block .. "\n"
-    else
-        return content .. "\n\n" .. block .. "\n"
-    end
-end
-
--- 7. Show Status (Insert/update status banner)
-function M.status(content)
-    ensure_git_repo()
-
-    local branch = get_current_branch()
-    local last_log, _ = git_exec('log -1 --pretty=format:"[%h] %s (%cr)"')
-    if not last_log or last_log == "" then
-        last_log = "No commits yet"
-    end
-
-    local mod_files = get_modified_files()
-    local status_desc = ""
-    if #mod_files == 0 then
-        status_desc = "Clean (all saved)"
-    else
-        status_desc = string.format("%d file(s) modified", #mod_files)
-    end
-
-    local block = string.format(
-        "<!-- BEGIN Git Easy Status -->\n> [!NOTE]\n> **Git Easy Status**\n> - **Current Branch**: `%s`\n> - **Last Snapshot**: %s\n> - **Working Tree**: %s\n<!-- END Git Easy Status -->",
-        branch,
-        last_log,
-        status_desc
-    )
-
-    -- If status block already exists, update in place
-    if content:find("<!%-%- BEGIN Git Easy Status %-%->") then
-        local pattern = "<!%-%- BEGIN Git Easy Status %-%->.-<!%-%- END Git Easy Status %-%->"
-        local updated, count = content:gsub(pattern, block)
-        if count > 0 then
-            return updated
-        end
-    end
-
-    -- Otherwise prepend or append
-    return block .. "\n\n" .. content
-end
-
--- 8. Add File to Version Control (git add)
-function M.add_file(content, target_file)
-    ensure_git_repo()
-
-    local file_to_add = target_file
-    if not file_to_add or file_to_add == "" then
-        -- If content is a single filename (short, single-line)
-        if #content > 0 and #content <= 200 and not content:find("\n") then
-            file_to_add = content:gsub("^%s+", ""):gsub("%s+$", "")
-        end
-    end
-
-    if file_to_add and file_to_add ~= "" then
-        git_exec(string.format('add "%s"', file_to_add:gsub('"', '\\"')))
-    else
-        git_exec("add -A")
-    end
-
-    return content
-end
-
--- 9. Exclude File from Version Control (add to .gitignore & unstage)
-function M.ignore_file(content, target_file)
-    ensure_git_repo()
-
-    local file_to_ignore = target_file
-    if not file_to_ignore or file_to_ignore == "" then
-        if #content > 0 and #content <= 200 and not content:find("\n") then
-            file_to_ignore = content:gsub("^%s+", ""):gsub("%s+$", "")
+    if not ctx.is_root then
+        table.insert(actions, {
+            id = "add_file",
+            label = tr(lang, "➕ Add to Git", "➕ Gitに追加 (Add File)"),
+        })
+        if is_path_ignored(ctx.root, ctx.target_path) then
+            table.insert(actions, {
+                id = "unignore_file",
+                label = tr(lang, "✅ Remove from .gitignore", "✅ .gitignoreから除外"),
+            })
         else
-            local mod_files = get_modified_files()
-            if #mod_files >= 1 then
-                file_to_ignore = mod_files[1]
-            end
+            table.insert(actions, {
+                id = "ignore_file",
+                label = tr(lang, "🚫 Add to .gitignore", "🚫 .gitignoreに追加"),
+            })
         end
-    end
-
-    if not file_to_ignore or file_to_ignore == "" then
-        return content
-    end
-
-    local root = get_repo_root()
-    local gitignore_path = root .. "/.gitignore"
-
-    -- Read existing .gitignore
-    local existing = ""
-    local rf = io.open(gitignore_path, "r")
-    if rf then
-        existing = rf:read("*a") or ""
-        rf:close()
     else
-        existing = DEFAULT_GITIGNORE
+        table.insert(actions, {
+            id = "new_draft",
+            label = tr(lang, "📝 New Draft", "📝 ドラフト作成"),
+        })
+        table.insert(actions, {
+            id = "switch_draft",
+            label = tr(lang, "🔄 Switch Draft", "🔄 ドラフト切替"),
+        })
+        table.insert(actions, {
+            id = "merge_draft",
+            label = tr(lang, "🔀 Merge Draft", "🔀 mainにマージ"),
+        })
+        table.insert(actions, {
+            id = "restore_latest",
+            label = tr(lang, "⏪ Restore Latest", "⏪ 最新に復元"),
+        })
+        table.insert(actions, {
+            id = "status",
+            label = tr(lang, "📊 Status", "📊 状態確認"),
+        })
     end
 
-    -- Clean target filename
-    local clean_name = file_to_ignore:gsub("^%./", "")
+    table.insert(actions, {
+        id = "history",
+        label = tr(lang, "📜 History", "📜 変更履歴 (History)"),
+    })
 
-    -- Check if already present in .gitignore
-    local escaped_name = clean_name:gsub("%-", "%%-"):gsub("%.", "%%.")
-    local pattern = "(^|[\r\n])" .. escaped_name .. "([\r\n]|$)"
-    if not existing:find(pattern) then
-        local wf = io.open(gitignore_path, "a")
-        if wf then
-            if #existing > 0 and existing:sub(-1) ~= "\n" then
-                wf:write("\n")
+    return actions
+end
+
+--- 4. Execute a VCS action (runs on background thread).
+function M.vcs_run(action_id, ctx)
+    local root = ctx.root
+    local lang = ctx.lang or "en"
+
+    -- Verify git binary exists
+    local ver = git_run(root, { "--version" })
+    if not ver.ok then
+        return {
+            title = "Git Easy",
+            message = tr(
+                lang,
+                "git command was not found in PATH. Please install Git first.",
+                "git コマンドが見つかりません。先に Git をインストールしてください。"
+            ),
+            refresh_tree = false,
+            reload_buffers = false,
+            open_history = false,
+        }
+    end
+
+    if action_id == "init_snapshot" then
+        if not ctx.is_root or not ctx.has_custom_root or ctx.is_repo or is_git_repo(root) then
+            return {
+                title = tr(lang, "Initialize Git", "Git管理を開始"),
+                message = tr(
+                    lang,
+                    "Open an uninitialized project folder first (File > Open Folder) to run git init safely.",
+                    "誤初期化を防ぐため、未初期化のプロジェクトフォルダを開いてから Git 管理を開始してください。"
+                ),
+                refresh_tree = false,
+                reload_buffers = false,
+                open_history = false,
+            }
+        end
+        local ok, msg = take_snapshot_internal(root, true, lang)
+        return {
+            title = ok and tr(lang, "Git Initialized", "Git管理を開始しました") or tr(lang, "Git Init Error", "Git初期化エラー"),
+            message = msg,
+            refresh_tree = ok,
+            reload_buffers = false,
+            open_history = ok,
+        }
+
+    elseif action_id == "snapshot" then
+        local ok, msg = take_snapshot_internal(root, false, lang)
+        return {
+            title = ok and tr(lang, "Snapshot Saved", "スナップショット保存") or tr(lang, "Snapshot Error", "スナップショットエラー"),
+            message = msg,
+            refresh_tree = ok,
+            reload_buffers = false,
+            open_history = false,
+        }
+
+    elseif action_id == "new_draft" then
+        local ok_snap, snap_msg = take_snapshot_internal(root, false, lang)
+        if not ok_snap then
+            return { title = tr(lang, "New Draft Error", "ドラフト作成エラー"), message = snap_msg, refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        local stamp = zee.now_formatted():gsub("[%s:]", "-")
+        local branch_name = "draft/rev-" .. stamp
+        local res = git_run(root, { "checkout", "-b", branch_name })
+        if not res.ok then
+            return { title = tr(lang, "New Draft Error", "ドラフト作成エラー"), message = trim(res.stderr), refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        set_last_draft(root, branch_name)
+        return {
+            title = tr(lang, "New Draft", "ドラフト作成"),
+            message = tr(
+                lang,
+                "Created and switched to draft branch: " .. branch_name,
+                "新しいドラフトブランチを作成して切り替えました: " .. branch_name
+            ),
+            refresh_tree = true,
+            reload_buffers = false,
+            open_history = false,
+        }
+
+    elseif action_id == "switch_draft" then
+        local ok_snap, snap_msg = take_snapshot_internal(root, false, lang)
+        if not ok_snap then
+            return { title = tr(lang, "Switch Draft Error", "ドラフト切替エラー"), message = snap_msg, refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        local current = get_current_branch(root)
+        local main_branch = get_main_branch(root)
+        local target
+        if current:match("^draft/") then
+            set_last_draft(root, current)
+            target = main_branch
+        else
+            local last = get_last_draft(root)
+            if last then
+                target = last
+            else
+                return M.vcs_run("new_draft", ctx)
             end
-            wf:write(clean_name .. "\n")
-            wf:close()
         end
-    end
-
-    -- If file is already tracked by git, remove it from git cache (untrack)
-    git_exec(string.format('rm --cached "%s"', clean_name:gsub('"', '\\"')))
-
-    return content
-end
-
--- 9b. Remove File from .gitignore (Unignore)
-function M.unignore_file(content, target_file)
-    ensure_git_repo()
-
-    local file_to_unignore = target_file
-    if not file_to_unignore or file_to_unignore == "" then
-        if #content > 0 and #content <= 200 and not content:find("\n") then
-            file_to_unignore = content:gsub("^%s+", ""):gsub("%s+$", "")
+        local res = git_run(root, { "checkout", target })
+        if not res.ok then
+            return { title = tr(lang, "Switch Draft Error", "ドラフト切替エラー"), message = trim(res.stderr), refresh_tree = false, reload_buffers = false, open_history = false }
         end
-    end
+        return {
+            title = tr(lang, "Switch Draft", "ドラフト切替"),
+            message = tr(lang, "Switched to branch: " .. target, "ブランチを切り替えました: " .. target),
+            refresh_tree = true,
+            reload_buffers = true,
+            open_history = false,
+        }
 
-    if not file_to_unignore or file_to_unignore == "" then
-        return content
-    end
-
-    local root = get_repo_root()
-    local gitignore_path = root .. "/.gitignore"
-    local rf = io.open(gitignore_path, "r")
-    if not rf then
-        return content
-    end
-
-    local lines = {}
-    local clean_name = file_to_unignore:gsub("^%./", "")
-    for line in rf:lines() do
-        local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
-        if trimmed ~= clean_name and trimmed ~= ("/" .. clean_name) then
-            table.insert(lines, line)
+    elseif action_id == "merge_draft" then
+        local current = get_current_branch(root)
+        local main_branch = get_main_branch(root)
+        if current == main_branch or not current:match("^draft/") then
+            return {
+                title = tr(lang, "Merge Draft", "mainにマージ"),
+                message = tr(
+                    lang,
+                    "You are currently on '" .. current .. "'. Switch to a draft branch first.",
+                    "現在は '" .. current .. "' ブランチです。ドラフトブランチ上で実行してください。"
+                ),
+                refresh_tree = false,
+                reload_buffers = false,
+                open_history = false,
+            }
         end
-    end
-    rf:close()
-
-    local wf = io.open(gitignore_path, "w")
-    if wf then
-        wf:write(table.concat(lines, "\n") .. "\n")
-        wf:close()
-    end
-
-    return content
-end
-
--- 10. Inspect File Version State (Helper for UI & right-click menu)
--- Returns: "untracked" | "modified" | "clean" | "ignored"
-function M.get_file_state(filepath)
-    ensure_git_repo()
-    if not filepath or filepath == "" then return "clean" end
-
-    local clean = filepath:gsub("^%./", "")
-    local out, ok = git_exec(string.format('status --porcelain "%s"', clean:gsub('"', '\\"')))
-    if not ok or not out or out == "" then
-        local ign_out, ign_ok = git_exec(string.format('check-ignore "%s"', clean:gsub('"', '\\"')))
-        if ign_ok and ign_out and ign_out ~= "" then
-            return "ignored"
+        local ok_snap, snap_msg = take_snapshot_internal(root, false, lang)
+        if not ok_snap then
+            return { title = tr(lang, "Merge Draft Error", "マージエラー"), message = snap_msg, refresh_tree = false, reload_buffers = false, open_history = false }
         end
-        return "clean"
+        local sw = git_run(root, { "checkout", main_branch })
+        if not sw.ok then
+            return { title = tr(lang, "Merge Draft Error", "マージエラー"), message = trim(sw.stderr), refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        local merge_msg = string.format("Apply draft '%s' into %s", current, main_branch)
+        local mg = git_run(root, { "merge", "--no-ff", current, "-m", merge_msg })
+        if not mg.ok then
+            return { title = tr(lang, "Merge Conflict / Error", "マージエラー"), message = trim(mg.stderr ~= "" and mg.stderr or mg.stdout), refresh_tree = true, reload_buffers = true, open_history = false }
+        end
+        return {
+            title = tr(lang, "Merge Draft", "mainにマージ"),
+            message = tr(
+                lang,
+                string.format("Merged '%s' into '%s'.", current, main_branch),
+                string.format("'%s' を '%s' にマージしました。", current, main_branch)
+            ),
+            refresh_tree = true,
+            reload_buffers = true,
+            open_history = false,
+        }
+
+    elseif action_id == "restore_latest" then
+        local rel = (not ctx.is_root) and normalize_rel_path(root, ctx.target_path) or nil
+        local res
+        if rel then
+            res = git_run(root, { "checkout", "HEAD", "--", rel })
+        else
+            res = git_run(root, { "checkout", "HEAD", "--", "." })
+        end
+        if not res.ok then
+            return { title = tr(lang, "Restore Error", "復元エラー"), message = trim(res.stderr), refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        return {
+            title = tr(lang, "Restore Latest", "最新に復元"),
+            message = rel
+                and tr(lang, "Restored '" .. rel .. "' to latest snapshot.", "'" .. rel .. "' を最新スナップショットに戻しました。")
+                or tr(lang, "Restored workspace files to latest snapshot.", "ワークスペースを最新スナップショットの状態に戻しました。"),
+            refresh_tree = true,
+            reload_buffers = true,
+            open_history = false,
+        }
+
+    elseif action_id == "add_file" then
+        local rel = normalize_rel_path(root, ctx.target_path)
+        local res
+        if rel then
+            res = git_run(root, { "add", "--", rel })
+        else
+            res = git_run(root, { "add", "-A" })
+        end
+        if not res.ok then
+            return { title = tr(lang, "Git Add Error", "Git追加エラー"), message = trim(res.stderr), refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        local name = rel or zee.basename(root)
+        return {
+            title = tr(lang, "Add to Git", "Gitに追加"),
+            message = tr(lang, "Added '" .. name .. "' to Git staging.", "'" .. name .. "' を Git の管理対象に追加しました。"),
+            refresh_tree = true,
+            reload_buffers = false,
+            open_history = false,
+        }
+
+    elseif action_id == "ignore_file" then
+        local rel = normalize_rel_path(root, ctx.target_path)
+        if not rel then
+            return { title = tr(lang, "Ignore File", ".gitignoreに追加"), message = tr(lang, "No target path selected.", "対象が選択されていません。"), refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        local entry = ctx.is_dir and (rel .. "/") or rel
+        local gitignore_path = zee.join_path(root, ".gitignore")
+        local existing = zee.read_file(gitignore_path) or DEFAULT_GITIGNORE
+        local already = false
+        for line in existing:gmatch("[^\r\n]+") do
+            local t = trim(line)
+            if t == entry or t == rel or t == ("/" .. entry) or t == ("/" .. rel) then
+                already = true
+                break
+            end
+        end
+        if not already then
+            local sep = (#existing > 0 and existing:sub(-1) ~= "\n") and "\n" or ""
+            zee.write_file(gitignore_path, existing .. sep .. entry .. "\n")
+        end
+        git_run(root, { "rm", "--cached", "-r", "--ignore-unmatch", "--", rel })
+        return {
+            title = tr(lang, "Add to .gitignore", ".gitignoreに追加"),
+            message = tr(lang, "Added '" .. entry .. "' to .gitignore.", "'" .. entry .. "' を .gitignore に追加しました。"),
+            refresh_tree = true,
+            reload_buffers = false,
+            open_history = false,
+        }
+
+    elseif action_id == "unignore_file" then
+        local rel = normalize_rel_path(root, ctx.target_path)
+        if not rel then
+            return { title = tr(lang, "Unignore File", ".gitignoreから除外"), message = tr(lang, "No target path selected.", "対象が選択されていません。"), refresh_tree = false, reload_buffers = false, open_history = false }
+        end
+        local entry = ctx.is_dir and (rel .. "/") or rel
+        local gitignore_path = zee.join_path(root, ".gitignore")
+        local existing = zee.read_file(gitignore_path)
+        if existing then
+            local kept = {}
+            for line in (existing .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+                local t = trim(line)
+                if t ~= rel and t ~= entry and t ~= ("/" .. rel) and t ~= ("/" .. entry) then
+                    table.insert(kept, line)
+                end
+            end
+            -- Drop trailing empty element introduced by appended sentinel newline
+            if #kept > 0 and kept[#kept] == "" then
+                table.remove(kept)
+            end
+            zee.write_file(gitignore_path, table.concat(kept, "\n") .. "\n")
+        end
+        return {
+            title = tr(lang, "Remove from .gitignore", ".gitignoreから除外"),
+            message = tr(lang, "Removed '" .. rel .. "' from .gitignore.", "'" .. rel .. "' を .gitignore から除外しました。"),
+            refresh_tree = true,
+            reload_buffers = false,
+            open_history = false,
+        }
+
+    elseif action_id == "status" then
+        local branch = get_current_branch(root)
+        local last_log, ok_log = git_stdout(root, { "log", "-1", "--pretty=format:[%h] %s (%cr)" })
+        if not ok_log or last_log == "" then
+            last_log = tr(lang, "No commits yet", "まだコミットがありません")
+        end
+        local st_out, _ = git_stdout(root, { "status", "--short" })
+        local changes = (st_out == "")
+            and tr(lang, "Clean (no uncommitted changes)", "クリーン（未保存の変更なし）")
+            or ("\n" .. st_out)
+        local msg = string.format(
+            "%s: %s\n%s: %s\n%s: %s",
+            tr(lang, "Branch", "ブランチ"), branch,
+            tr(lang, "Latest", "最新"), last_log,
+            tr(lang, "Changes", "変更状態"), changes
+        )
+        return {
+            title = tr(lang, "Git Status", "Git 状態確認"),
+            message = msg,
+            refresh_tree = false,
+            reload_buffers = false,
+            open_history = false,
+        }
+
+    elseif action_id == "history" then
+        return {
+            title = "",
+            message = "",
+            refresh_tree = false,
+            reload_buffers = false,
+            open_history = true,
+        }
     end
 
-    local code = out:sub(1, 2)
-    if code:find("?") then
-        return "untracked"
-    elseif code:find("M") or code:find("A") or code:find("D") then
-        return "modified"
-    end
-    return "clean"
+    return {
+        title = "Git Easy",
+        message = "Unknown action: " .. tostring(action_id),
+        refresh_tree = false,
+        reload_buffers = false,
+        open_history = false,
+    }
 end
 
 -- ---------------------------------------------------------------------------
--- Plugin Entry Points
+-- Legacy Text-Transform Entry Points (kept for TUI / backwards compatibility)
 -- ---------------------------------------------------------------------------
 
 function M.execute_command(command, content)
-    if not is_git_installed() then
-        return content
+    local root = os.getenv("ZEE_WORKSPACE_ROOT") or "."
+    local map = {
+        git_easy_snapshot = "snapshot",
+        git_easy_new_draft = "new_draft",
+        git_easy_merge_draft = "merge_draft",
+        git_easy_switch_draft = "switch_draft",
+        git_easy_restore_latest = "restore_latest",
+        git_easy_add_file = "add_file",
+        git_easy_ignore_file = "ignore_file",
+        git_easy_unignore_file = "unignore_file",
+        git_easy_history = "history",
+        git_easy_status = "status",
+    }
+    local action = map[command]
+    if action then
+        M.vcs_run(action, {
+            root = root,
+            target_path = root,
+            is_root = true,
+            is_dir = true,
+            has_custom_root = true,
+            is_repo = is_git_repo(root),
+            lang = "en",
+        })
     end
-
-    if command == "git_easy_snapshot" then
-        return M.save_snapshot(content)
-    elseif command == "git_easy_new_draft" then
-        return M.new_draft(content)
-    elseif command == "git_easy_merge_draft" then
-        return M.merge_draft(content)
-    elseif command == "git_easy_switch_draft" then
-        return M.switch_draft(content)
-    elseif command == "git_easy_restore_latest" then
-        return M.restore_latest(content)
-    elseif command == "git_easy_history" then
-        return M.history(content)
-    elseif command == "git_easy_status" then
-        return M.status(content)
-    elseif command == "git_easy_add_file" then
-        return M.add_file(content)
-    elseif command == "git_easy_ignore_file" then
-        return M.ignore_file(content)
-    elseif command == "git_easy_unignore_file" then
-        return M.unignore_file(content)
-    else
-        return content
-    end
+    return content
 end
 
 function M.transform_text(command, content)

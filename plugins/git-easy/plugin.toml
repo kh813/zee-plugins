@@ -1,6 +1,6 @@
 id = "git-easy"
 name = "Git Easy"
-version = "20261025.4"
+version = "20261205.1"
 experimental = true
 type = "lua"
 entry = "init.lua"
@@ -10,6 +10,7 @@ languages = ["*"]
 
 [capabilities]
 outline_provider = false
+vcs_provider = true
 commands = [
     "git_easy_snapshot",
     "git_easy_new_draft",
