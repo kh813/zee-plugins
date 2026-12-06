@@ -123,16 +123,62 @@ local function git_stdout(root, args)
     return trim(res.stdout), res.ok, trim(res.stderr)
 end
 
+local function resolve_repo_root(dir)
+    if not dir or dir == "" then
+        return nil
+    end
+    local top, ok = git_stdout(dir, { "rev-parse", "--show-toplevel" })
+    if ok and top ~= "" then
+        return top
+    end
+    -- Fallback when `.git` exists directly in `dir` (e.g. brand-new or unusual setup)
+    if zee.path_exists(zee.join_path(dir, ".git")) then
+        return dir
+    end
+    return nil
+end
+
 local function is_git_repo(root)
-    if not root or root == "" then
+    return resolve_repo_root(root) ~= nil
+end
+
+-- Scans immediate and second-level child directories (skipping dotfiles & heavy build dirs)
+-- to detect whether `dir` is a parent folder (e.g. `Documents/`) containing existing `.git`
+-- repositories. Prevents accidental outer `git init` creating embedded repositories.
+local SKIP_SCAN_DIRS = {
+    [".git"] = true,
+    ["node_modules"] = true,
+    ["target"] = true,
+    ["dist"] = true,
+    ["build"] = true,
+    [".venv"] = true,
+    ["venv"] = true,
+    ["Library"] = true,
+}
+
+local function has_child_git_repos_depth(dir, depth)
+    if not dir or dir == "" or depth <= 0 or not zee.list_dir then
         return false
     end
-    -- Fast-path check for `.git` directory or worktree/submodule `.git` file
-    if zee.path_exists(zee.join_path(root, ".git")) then
-        return true
+    local entries = zee.list_dir(dir)
+    if type(entries) ~= "table" then
+        return false
     end
-    local out, ok = git_stdout(root, { "rev-parse", "--is-inside-work-tree" })
-    return ok and out == "true"
+    for _, entry in ipairs(entries) do
+        if entry.is_dir and entry.name and not entry.name:match("^%.") and not SKIP_SCAN_DIRS[entry.name] then
+            if zee.path_exists(zee.join_path(entry.path, ".git")) then
+                return true
+            end
+            if depth > 1 and has_child_git_repos_depth(entry.path, depth - 1) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function has_child_git_repos(dir)
+    return has_child_git_repos_depth(dir, 2)
 end
 
 local function get_current_branch(root)
@@ -333,22 +379,25 @@ end
 -- Generic Zee VCS Provider Contract
 -- ---------------------------------------------------------------------------
 
---- 1. Probe repository status, current branch, and recent commits (runs on background thread).
-function M.vcs_status(root, max_commits)
+--- 1. Probe repository status, resolved repo_root, current branch, and recent commits (background thread).
+function M.vcs_status(probe_dir, max_commits)
     local limit = tonumber(max_commits) or 50
-    if not root or root == "" or not is_git_repo(root) then
+    local repo_root = resolve_repo_root(probe_dir)
+    if not repo_root then
         return {
             is_repo = false,
+            repo_root = "",
+            has_nested_repos = has_child_git_repos(probe_dir),
             branch = "",
             commits = {},
         }
     end
 
-    local branch = get_current_branch(root)
+    local branch = get_current_branch(repo_root)
     local commits = {}
     local sep = "\31" -- ASCII Unit Separator
     local fmt = "%h" .. sep .. "%an" .. sep .. "%cr" .. sep .. "%s"
-    local log_res = git_run(root, {
+    local log_res = git_run(repo_root, {
         "log",
         "-n", tostring(limit),
         "--pretty=format:" .. fmt,
@@ -380,6 +429,8 @@ function M.vcs_status(root, max_commits)
 
     return {
         is_repo = true,
+        repo_root = repo_root,
+        has_nested_repos = false,
         branch = branch,
         commits = commits,
     }
@@ -390,7 +441,8 @@ function M.vcs_commit_details(root, hash)
     if type(hash) ~= "string" or not hash:match("^[0-9a-fA-F]+$") then
         return "Invalid commit hash."
     end
-    local res = git_run(root, {
+    local repo_root = resolve_repo_root(root) or root
+    local res = git_run(repo_root, {
         "show",
         "--stat",
         "--format=Commit: %H%nAuthor: %an <%ae>%nDate:   %ad%n%n%s%n%b",
@@ -409,13 +461,17 @@ function M.vcs_actions(ctx)
     local actions = {}
 
     -- Always check live repository status (`.git` presence or enclosing repo) so a stale
-    -- cached `ctx.is_repo = false` can NEVER offer `git init` on an already-initialized folder.
-    local repo = is_git_repo(ctx.root)
+    -- cached `ctx.is_repo = false` can NEVER offer `git init` on an already-initialized folder,
+    -- and multi-repo parent folders (e.g. `Documents/` containing `blog-drafts/.git`) resolve
+    -- each target to its own enclosing repository.
+    local probe = ctx.is_dir and ctx.target_path or ctx.root
+    local repo_root = resolve_repo_root(probe) or resolve_repo_root(ctx.root)
 
-    -- Safe init rule: ONLY on an uninitialized custom workspace root folder
-    -- (never on subfolders, never inside an existing repo, never on default home dir).
-    if not repo then
-        if ctx.is_root and ctx.has_custom_root then
+    -- Safe init rule: ONLY on an uninitialized custom workspace root folder with NO nested repos
+    -- (never on subfolders, never inside an existing repo, never on default home dir, never
+    -- wrapping existing child `.git` repositories).
+    if not repo_root then
+        if ctx.is_root and ctx.has_custom_root and not has_child_git_repos(ctx.root) then
             table.insert(actions, {
                 id = "init_snapshot",
                 label = tr(lang, "📸 Initialize Git (git init)", "📸 Git管理を開始 (git init)"),
@@ -435,7 +491,7 @@ function M.vcs_actions(ctx)
             id = "add_file",
             label = tr(lang, "➕ Add to Git", "➕ Gitに追加 (Add File)"),
         })
-        if is_path_ignored(ctx.root, ctx.target_path) then
+        if is_path_ignored(repo_root, ctx.target_path) then
             table.insert(actions, {
                 id = "unignore_file",
                 label = tr(lang, "✅ Remove from .gitignore", "✅ .gitignoreから除外"),
@@ -477,9 +533,21 @@ function M.vcs_actions(ctx)
     return actions
 end
 
+local function tag_repo_title(title, root)
+    if not title or title == "" then
+        return ""
+    end
+    local name = zee.basename(root)
+    if name and name ~= "" then
+        return title .. " [" .. name .. "]"
+    end
+    return title
+end
+
 --- 4. Execute a VCS action (runs on background thread).
 function M.vcs_run(action_id, ctx)
-    local root = ctx.root
+    local resolved = resolve_repo_root(ctx.root)
+    local root = resolved or ctx.root
     local lang = ctx.lang or "en"
 
     -- Verify git binary exists
@@ -499,22 +567,29 @@ function M.vcs_run(action_id, ctx)
     end
 
     if action_id == "init_snapshot" then
-        if not ctx.is_root or not ctx.has_custom_root or ctx.is_repo or is_git_repo(root) then
-            return {
-                title = tr(lang, "Initialize Git", "Git管理を開始"),
-                message = tr(
+        if not ctx.is_root or not ctx.has_custom_root or ctx.is_repo or resolved ~= nil or has_child_git_repos(ctx.root) then
+            local msg = has_child_git_repos(ctx.root)
+                and tr(
+                    lang,
+                    "Subfolders already contain Git repositories. Open or right-click a subfolder instead of initializing the parent folder.",
+                    "サブフォルダ内にすでに Git リポジトリが存在するため、親フォルダでの git init を中止しました。配下のフォルダを右クリックして操作してください。"
+                )
+                or tr(
                     lang,
                     "Open an uninitialized project folder first (File > Open Folder) to run git init safely.",
                     "誤初期化を防ぐため、未初期化のプロジェクトフォルダを開いてから Git 管理を開始してください。"
-                ),
+                )
+            return {
+                title = tr(lang, "Initialize Git", "Git管理を開始"),
+                message = msg,
                 refresh_tree = false,
                 reload_buffers = false,
                 open_history = false,
             }
         end
-        local ok, msg = take_snapshot_internal(root, true, lang)
+        local ok, msg = take_snapshot_internal(ctx.root, true, lang)
         return {
-            title = ok and tr(lang, "Git Initialized", "Git管理を開始しました") or tr(lang, "Git Init Error", "Git初期化エラー"),
+            title = tag_repo_title(ok and tr(lang, "Git Initialized", "Git管理を開始しました") or tr(lang, "Git Init Error", "Git初期化エラー"), ctx.root),
             message = msg,
             refresh_tree = ok,
             reload_buffers = false,
@@ -524,7 +599,7 @@ function M.vcs_run(action_id, ctx)
     elseif action_id == "snapshot" then
         local ok, msg = take_snapshot_internal(root, false, lang)
         return {
-            title = ok and tr(lang, "Snapshot Saved", "スナップショット保存") or tr(lang, "Snapshot Error", "スナップショットエラー"),
+            title = tag_repo_title(ok and tr(lang, "Snapshot Saved", "スナップショット保存") or tr(lang, "Snapshot Error", "スナップショットエラー"), root),
             message = msg,
             refresh_tree = ok,
             reload_buffers = false,
@@ -744,7 +819,7 @@ function M.vcs_run(action_id, ctx)
             tr(lang, "Changes", "変更状態"), changes
         )
         return {
-            title = tr(lang, "Git Status", "Git 状態確認"),
+            title = tag_repo_title(tr(lang, "Git Status", "Git 状態確認"), root),
             message = msg,
             refresh_tree = false,
             reload_buffers = false,

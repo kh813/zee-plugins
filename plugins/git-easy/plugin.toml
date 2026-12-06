@@ -1,6 +1,6 @@
 id = "git-easy"
 name = "Git Easy"
-version = "20261206.1"
+version = "20261206.2"
 experimental = true
 type = "lua"
 entry = "init.lua"
