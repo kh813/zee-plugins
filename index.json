@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "updated_at": "2026-12-05T00:00:00Z",
+  "updated_at": "2026-12-06T00:00:00Z",
   "plugins": [
     {
       "id": "git-easy",
       "name": "Git Easy",
-      "version": "20261205.1",
+      "version": "20261206.1",
       "experimental": true,
       "type": "lua",
       "author": "hiroshi",

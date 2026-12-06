@@ -124,6 +124,13 @@ local function git_stdout(root, args)
 end
 
 local function is_git_repo(root)
+    if not root or root == "" then
+        return false
+    end
+    -- Fast-path check for `.git` directory or worktree/submodule `.git` file
+    if zee.path_exists(zee.join_path(root, ".git")) then
+        return true
+    end
     local out, ok = git_stdout(root, { "rev-parse", "--is-inside-work-tree" })
     return ok and out == "true"
 end
@@ -401,9 +408,13 @@ function M.vcs_actions(ctx)
     local lang = ctx.lang or "en"
     local actions = {}
 
+    -- Always check live repository status (`.git` presence or enclosing repo) so a stale
+    -- cached `ctx.is_repo = false` can NEVER offer `git init` on an already-initialized folder.
+    local repo = is_git_repo(ctx.root)
+
     -- Safe init rule: ONLY on an uninitialized custom workspace root folder
     -- (never on subfolders, never inside an existing repo, never on default home dir).
-    if not ctx.is_repo then
+    if not repo then
         if ctx.is_root and ctx.has_custom_root then
             table.insert(actions, {
                 id = "init_snapshot",
